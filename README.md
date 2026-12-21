@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/DTA-Projects/canvas-reader/actions/workflows/ci.yml/badge.svg)](https://github.com/DTA-Projects/canvas-reader/actions)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License: GPLv3](https://img.shields.io/badge/license-GPLv3-green.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)
 
 Sync your Canvas courses to a local folder — **pages as clean Markdown, textbooks as PDFs** — that you and AI coding agents like [OpenCode](https://opencode.ai) can read offline.
@@ -258,8 +258,13 @@ uv run pytest          # fully offline — no Canvas account needed
 uv run ruff check .
 ```
 
-## License & Disclaimer
+## License
 
-[MIT](LICENSE). This is an unofficial tool, not affiliated with or endorsed by Instructure.
-It uses Canvas's public API endpoints; downloading course material is intended for your own
-personal, offline study — respect your institution's acceptable-use policy.
+Original software, including scripts, configuration files and code examples, is licensed under [GNU GPLv3](LICENSE) (`GPL-3.0-only`).
+
+Original documentation, including this README, guides and diagrams, is licensed under [CC BY-SA 4.0](LICENSE-DOCS). Credit [DTA-Projects](https://github.com/DTA-Projects/canvas-reader), link to the license, indicate changes and share adaptations under the same or a compatible license.
+
+This is an unofficial tool, not affiliated with or endorsed by Instructure. Course materials and downloaded content are excluded.
+It uses Canvas's public API endpoints. Download course material only for personal, offline study and respect your institution's acceptable-use policy.
+
+Third-party materials retain their own terms. Earlier versions distributed under the [MIT license](https://github.com/DTA-Projects/canvas-reader/blob/6a51aa4f19d143944e20d39e694ace0d1da6e36d/LICENSE) retain those terms.
