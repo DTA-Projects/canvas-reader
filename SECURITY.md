@@ -1,33 +1,21 @@
-# Security Policy
+# Security
 
 ## Reporting a vulnerability
 
-Please use [GitHub private vulnerability reporting](https://github.com/DTA-Projects/canvas-reader/security)
-if available, or open a minimal issue titled `security:` **without** including
-credentials, tokens, cookies, school names, or course material.
+Use [private vulnerability reporting](https://github.com/DTA-Projects/canvas-reader/security) when available. If it's unavailable, open an issue titled `security: contact request` asking for a private way to follow up. Leave out the reproduction steps and any identifying details until you have a private channel.
 
-## How this project handles credentials
+## If you exposed a credential
 
-- Credentials live only in `.env` (gitignored) or process environment variables.
-- `.env` is created with owner-only permissions (`600`) on Linux/macOS.
-- Credentials are sent **only** to `CANVAS_HOST` — file downloads follow redirects
-  by hand so tokens/cookies never reach CDN or S3 hosts.
-- Logs and error messages never include credential values; error text from Canvas
-  is passed through, credential headers are not.
-- Exit code `2` always means "your credential expired or was revoked" — rotate and
-  update `.env`.
+Revoke an API token under **Approved Integrations**. For a leaked session cookie, sign out of Canvas and use your school's session controls to end the affected session. Contact school support if you can't confirm it ended. Closing a browser tab alone doesn't revoke access.
 
-## What a Canvas credential means
+Replace the credential in your environment or `.env`. Run `canvas whoami` and check the account. If the command exits with code `2`, check for an older credential in the shell environment.
 
-A session cookie or API token grants **your full student access** to your school's
-Canvas: grades, submissions, personal data. Treat it like a password:
+## Before sharing a log
 
-- never commit it, never paste it into issues/chats/screenshots
-- rotate it if exposed: delete the token under *Approved Integrations*, or simply
-  log out of Canvas (which invalidates the session cookie)
-- on shared machines, prefer the API token with a short expiry if your school allows it
+Remove names, school addresses, course IDs, links with query strings, cookies and tokens. Canvas error messages can include details about your account. Use a fictional course when describing what happened.
 
-## Course content
+## Local files
 
-Synced content (`content/`) and PDFs are ignored by git. Textbooks and course
-material are copyrighted — do not commit or redistribute them.
+The CLI reads credentials from the environment or `.env`. On Linux and macOS it creates the file with owner-only permissions. Download requests should send credentials only to `CANVAS_HOST`, including when a file redirects to another host.
+
+The repository ignores `.env`, `content/` and PDFs. Check the ignore rules if you use a different folder. Leave `STUDY_REPO` unset unless you intend to publish course Markdown and have permission to do so.

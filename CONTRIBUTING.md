@@ -1,45 +1,37 @@
 # Contributing
 
-Thanks for helping. This project stays small on purpose — a focused CLI, a
-tested network layer, and an agent-friendly content layout.
+You can run the test suite without a Canvas account. For a bug in a course page, reduce the page to a short example with invented text and add a test that reproduces the problem.
 
 ## Development setup
 
-Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/) (or plain pip).
+Install Python 3.11 or later and [uv](https://docs.astral.sh/uv/).
 
-```bash
+```sh
 git clone https://github.com/DTA-Projects/canvas-reader.git
 cd canvas-reader
-uv sync --extra dev      # or: python -m venv .venv && . .venv/bin/activate && pip install -e ".[dev]"
+uv sync --extra dev
 ```
+
+If you already use a virtual environment, `python -m pip install -e ".[dev]"` installs the development dependencies there.
 
 ## Checks
 
-```bash
-uv run pytest            # 73 tests, fully offline — no Canvas account needed
+```sh
+uv run pytest
 uv run ruff check src tests
-uv run ruff format src tests
+uv run ruff format --check src tests
 ```
 
-CI runs the same checks on Linux, Windows, and macOS across Python 3.11 and 3.14.
-A PR must stay green on all of them.
+Run `uv run ruff format src tests` to apply formatting changes. Check that CI passes on Linux, Windows and macOS before merging.
 
-## Ground rules
+## Pull requests
 
-- **Tests never hit the network.** Mock HTTP with `responses`; commit fixtures as
-  plain HTML strings, not real course material.
-- **No real credentials, course IDs, school names, or PDFs** in commits, tests,
-  or docs. `.env`, `content/`, and `*.pdf` are gitignored for a reason (see
-  GitHub's 100 MB per-file limit and basic privacy).
-- **One dependency earns its place.** Prefer the standard library; every
-  dependency must be justified in the PR description.
-- **Keep the module count low.** `store` (disk), `canvas` (network), `convert`
-  (text), `cli` (commands). If you're adding a fifth module, explain why.
-- Follow the existing style; `ruff format` is authoritative.
+- Mock HTTP with `responses`. Keep tests offline and use fictional HTML fixtures. Leave out real login details, school names, IDs, course material and PDFs.
+- Follow the existing division of work between `store` for disk access, `canvas` for requests, `convert` for text and `cli` for commands.
+- Prefer the standard library. Explain any new dependency or module in the pull request.
 
 ## Release checklist (maintainers)
 
-1. Bump `version` in `pyproject.toml` and `src/canvas_reader/__init__.py`
-2. Update `CHANGELOG.md`
-3. Tag `vX.Y.Z` — installs pin tags via
-   `uv tool install git+https://github.com/DTA-Projects/canvas-reader@vX.Y.Z`
+1. Update the version in `pyproject.toml` and `src/canvas_reader/__init__.py`.
+2. Record the changes in [CHANGELOG.md](CHANGELOG.md).
+3. Tag the release `vX.Y.Z`. Check the tagged install with `uv tool install git+https://github.com/DTA-Projects/canvas-reader@vX.Y.Z` using the new tag.
