@@ -18,4 +18,4 @@ Remove names, school addresses, course IDs, links with query strings, cookies an
 
 The CLI reads credentials from the environment or `.env`. On Linux and macOS it creates the file with owner-only permissions. Download requests should send credentials only to `CANVAS_HOST`, including when a file redirects to another host.
 
-The repository ignores `.env`, `content/` and PDFs. Check the ignore rules if you use a different folder. Leave `STUDY_REPO` unset unless you intend to publish course Markdown and have permission to do so.
+The repository ignores `.env`, `content/` and PDFs. Check the ignore rules if you use a different folder. Leave `STUDY_REPO` unset unless you intend to publish course Markdown, have permission to do so, and have confirmed the remote is private. The publisher does not verify remote visibility. Each sync—including a single-course or books-only sync—can attempt to publish all cached course Markdown, and all changes in its local publishing checkout are staged. Check the [publishing instructions](README.md#study-materials-private-github-repo) before enabling it. Keep credentials and private notes outside that checkout.
