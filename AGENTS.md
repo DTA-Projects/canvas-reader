@@ -10,7 +10,7 @@ sidecars for search). This file teaches agents how to work with that content.
 |---|---|
 | `canvas sync` | Refresh all courses (or one: `canvas sync "BIO"`) |
 | `canvas sync --books-only` | Only refresh PDF textbooks |
-| `canvas status --json` | What's synced, without touching the network beyond auth |
+| `canvas status --json` | What's synced locally; no Canvas network request |
 | `canvas list --json` | Course IDs and names |
 | `canvas whoami` | Verify credentials still work |
 
@@ -30,10 +30,12 @@ content/courses/<id>-<slug>/
 `content/` is gitignored — it is private, per-device data. Never commit it, never
 paste its contents wholesale into issues, and never push PDFs to GitHub.
 
-When `STUDY_REPO` is set, each sync also pushes a Markdown-only copy into that
-private repo's `canvas/<course>/` folders — read from `content/` locally; never
-publish more than Markdown yourself. Files the tool did not publish (handwritten
-notes inside the course folders) are preserved on every publish.
+When `STUDY_REPO` is set, each sync attempts to publish Markdown from every cached
+course into the remote's `canvas/<course>/` folders, regardless of the selected
+course. The CLI does not verify remote visibility and stages all changes in its
+publishing checkout. Read from `content/` locally. Keep handwritten notes in a
+separate location and do not assume all files in the publishing checkout are
+safe to push. See the README for the publishing boundary.
 
 ## How to answer course questions
 
@@ -42,8 +44,7 @@ notes inside the course folders) are preserved on every publish.
 2. Glob/grep inside `content/courses/*/pages/` before reading whole files; for due
    dates grep `modules.md` first — items render as `— due Oct 5, 2026 5:00 PM CDT`.
 3. For textbooks, check `canvas status` — a `Textbooks: <folder>` line means a
-   shared textbook folder is configured (here: `Z:\Textbooks`, i.e.
-   `/mnt/z/Textbooks` under WSL); prefer those PDFs, and fall back to
+   shared textbook folder is configured (if configured locally); prefer those PDFs, and fall back to
    `content/courses/*/files/` + their `.txt` sidecars. Grep the sidecar to find
    the page, then `read` the `.pdf` (the read tool passes PDFs to the model
    directly) for diagrams.

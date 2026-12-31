@@ -28,8 +28,7 @@ content/
    (rendered as `— due Oct 5, 2026 …`), `*.txt` sidecars for textbook passages.
    Read whole files only after grep narrows the location.
 3. PDF textbooks: check `canvas status` for a `Textbooks: <folder>` line first —
-   that shared folder holds the school-issued textbooks (here `Z:\Textbooks`,
-   mounted at `/mnt/z/Textbooks` under WSL). Otherwise grep the `.txt` sidecar
+   that shared folder may contain locally supplied textbooks. Otherwise grep the `.txt` sidecar
    under `content/courses/*/files/` to find the section, then `read` the
    matching `.pdf` — the read tool passes PDFs (≤20 MiB) to the model directly.
    `grep` cannot search inside PDFs; that is why the sidecars exist.
@@ -41,6 +40,6 @@ content/
 
 ## Auth failures
 
-Exit code `2` means the Canvas credential expired (session cookies last ~24h).
-Tell the user to copy a fresh `_canvas_session` cookie into `.env`, then rerun
-`canvas sync`. Do not attempt to bypass this.
+Exit code `2` means authentication failed or expired. Tell the user to replace
+the credential locally using their institution's permitted login method, then
+verify with `canvas whoami` before retrying. Do not attempt to bypass this.
