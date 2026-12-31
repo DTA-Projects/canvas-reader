@@ -1,161 +1,174 @@
-"""Publish synced Markdown to the user's private study repo.
-
-The clone's ``canvas/`` subtree mixes tool-published files with the user's own
-notes. The tool only ever replaces or removes files it published itself
-(recorded in ``.study-materials.json``); anything the user adds in the clone
-survives every publish.
-"""
+"""Explicit, narrowly scoped export of generated Markdown to a private GitHub repo."""
 
 from __future__ import annotations
 
-import json
 import os
+import re
 import shutil
 import subprocess
 from datetime import date
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from .store import Config, write_text
+from .store import Config, load_manifest, slugify
 
-SUBTREE = "canvas"  # the folder this tool publishes into
-CLONE_NAME = ".study-materials"  # local mirror, living inside content/ (gitignored)
-RECORD_NAME = ".study-materials.json"  # files the tool published last time
-
-_GIT_ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}  # fail fast, never hang on a prompt
+SUBTREE = "canvas"
+# The old persistent checkout is deliberately no longer used or deleted.
+CLONE_NAME = ".study-materials"
 
 
 class PublishError(Exception):
-    """A git operation failed. Publishing is best-effort and never fatal to sync."""
+    """Publishing failed; the local Canvas cache is unchanged."""
 
 
-def _git(clone: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
-        ["git", "-C", str(clone), *args],
-        capture_output=True,
-        text=True,
-        env=_GIT_ENV,
-    )
-    if check and proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-        raise PublishError(f"git {' '.join(args)}: {detail}")
-    return proc
-
-
-def _ensure_clone(url: str, clone: Path) -> Path:
-    """Clone the study repo once, then fast-forward it before each publish.
-
-    A pull that cannot fast-forward re-clones — but only when the mirror has no
-    local changes, so uncommitted work (e.g. handwritten notes) is never
-    discarded. content/ and the remote are the sources of truth.
-    """
-    if not (clone / ".git").is_dir():
-        clone.parent.mkdir(parents=True, exist_ok=True)
-        proc = subprocess.run(
-            ["git", "clone", "--quiet", url, str(clone)],
-            capture_output=True,
-            text=True,
-            env=_GIT_ENV,
-        )
-        if proc.returncode != 0:
-            raise PublishError(f"clone {url}: {(proc.stderr or proc.stdout).strip()}")
-        return clone
-    _git(clone, "remote", "set-url", "origin", url)  # STUDY_REPO may have changed
+def _run(args: list[str], *, cwd: Path | None = None) -> str:
+    # Do not pass Canvas credentials to Git, credential helpers or gh.
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("CANVAS_API_TOKEN", "CANVAS_SESSION") and not key.startswith("GIT_")
+    }
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"})
     try:
-        _git(clone, "pull", "--ff-only", "--quiet")
-    except PublishError as exc:
-        if _git(clone, "status", "--porcelain").stdout.strip():
-            raise PublishError(f"mirror cannot fast-forward and has local changes: {exc}") from exc
-        shutil.rmtree(clone, ignore_errors=True)
-        return _ensure_clone(url, clone)
-    return clone
+        proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True, env=env, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        raise PublishError(f"{args[0]} is unavailable or timed out") from None
+    if proc.returncode != 0:
+        # Git diagnostics may contain credential-bearing URLs or private paths.
+        raise PublishError(f"{args[0]} {args[1]} failed (exit {proc.returncode})")
+    return proc.stdout.strip()
 
 
-def _identity_args(clone: Path) -> list[str]:
-    """Commit as the user's git identity when one is configured, else a generic author."""
-    if _git(clone, "config", "--get", "user.email", check=False).stdout.strip():
-        return []
-    return [
-        "-c",
-        "user.name=canvas-reader",
-        "-c",
-        "user.email=canvas-reader@users.noreply.github.com",
-    ]
+def _private_remote(url: str) -> str:
+    """Accept only canonical GitHub remotes; fail closed if visibility is unknown."""
+    match = re.fullmatch(
+        r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+        r"([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?",
+        url,
+    )
+    if not match or match[2] in (".", ".."):
+        raise PublishError("STUDY_REPO must be a github.com HTTPS or SSH repository URL")
+    repo = f"{match[1]}/{match[2]}"
+    try:
+        visibility = _run(
+            ["gh", "api", "--hostname", "github.com", f"repos/{repo}", "--jq", ".visibility"]
+        )
+    except PublishError:
+        raise PublishError(
+            "cannot verify repository privacy; install and authenticate gh"
+        ) from None
+    if visibility != "private":
+        raise PublishError("destination must be a verified private GitHub repository")
+    return url.rstrip("/")
 
 
-def _prune_empty_dirs(root: Path) -> None:
-    """Remove directories left empty after tool files were deleted."""
-    for dirpath, _dirnames, _filenames in os.walk(root, topdown=False):
-        path = Path(dirpath)
-        if path == root:
-            continue
-        try:
-            path.rmdir()  # only succeeds when empty
-        except OSError:
-            pass
+def _plain_file(root: Path, relative: str) -> Path:
+    """Reject traversal and symlinks when selecting or copying generated files."""
+    rel = Path(relative)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        raise PublishError("invalid path in the local manifest")
+    path = root
+    for part in rel.parts:
+        path /= part
+        if path.is_symlink():
+            raise PublishError("refusing to publish through a symbolic link")
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise PublishError("generated path escapes its root")
+    return path
 
 
-def publish_markdown(cfg: Config) -> str | None:
-    """Copy every course's Markdown into the managed subtree, commit, push.
+def _page_filename(url: str, metadata: object) -> str:
+    # Old manifests stored just timestamps. The generated filename is recoverable.
+    name = metadata.get("name") if isinstance(metadata, dict) else slugify(url) + ".md"
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9-]+\.md", name):
+        raise PublishError("invalid page filename in manifest; sync the course again")
+    return name
 
-    Files the tool published before but that no longer exist locally are
-    removed; anything else under the subtree is left alone. Returns a short
-    status line, or None when STUDY_REPO is not configured.
+
+def publish_plan(cfg: Config, course_ids: list[str]) -> dict[str, Path]:
+    """Select only recorded generated pages, modules and syllabi for named courses."""
+    manifest = load_manifest(cfg.content_dir)
+    courses_root = cfg.content_dir / "courses"
+    if courses_root.is_symlink():
+        raise PublishError("refusing a symbolic-link courses directory")
+    plan: dict[str, Path] = {}
+    for course_id in course_ids:
+        entry = manifest["courses"].get(course_id)
+        if not entry or not entry.get("synced_at") or entry.get("sync_state") != "complete":
+            raise PublishError(f"course {course_id} needs a successful full sync before publishing")
+        slug = entry.get("slug", course_id)
+        if not isinstance(slug, str) or not re.fullmatch(r"[0-9]+(?:-[a-z0-9-]+)?", slug):
+            raise PublishError("invalid course directory in manifest")
+        if slug.split("-", 1)[0] != course_id:
+            raise PublishError("course directory does not match selected course ID")
+        names = ["README.md", "modules.md"]
+        names += [
+            f"pages/{_page_filename(url, metadata)}"
+            for url, metadata in sorted(entry.get("pages", {}).items())
+        ]
+        for name in names:
+            src = _plain_file(courses_root, f"{slug}/{name}")
+            if not src.is_file():
+                raise PublishError(f"course {course_id} has missing generated files; sync it again")
+            plan[f"{SUBTREE}/{slug}/{name}"] = src
+    if not plan:
+        raise PublishError("no complete courses selected")
+    return plan
+
+
+def publish_markdown(cfg: Config, course_ids: list[str], *, dry_run: bool = False) -> dict:
+    """Export a reviewed list of generated files using a disposable checkout.
+
+    Existing remote files outside the plan are never staged, modified, or deleted.
+    A fresh checkout makes retries safe and cannot discard users' local commits.
     """
     if not cfg.study_repo:
-        return None
-    source = cfg.content_dir / "courses"
-    if not source.is_dir():
-        raise PublishError(f"nothing to publish: {source} does not exist")
-
-    clone = _ensure_clone(cfg.study_repo, cfg.content_dir / CLONE_NAME)
-    try:
-        previous = set(json.loads((cfg.content_dir / RECORD_NAME).read_text(encoding="utf-8")))
-    except (OSError, json.JSONDecodeError, TypeError):
-        previous = set()
-
-    managed = clone / SUBTREE
-    published: set[str] = set()
-    count = 0
-    for course_dir in sorted(source.iterdir()):
-        if not course_dir.is_dir():
-            continue
-        count += 1
-        rel_course = f"{SUBTREE}/{course_dir.name}"
-        candidates = sorted(course_dir.glob("*.md"))
-        pages = course_dir / "pages"
-        if pages.is_dir():
-            candidates += sorted(pages.rglob("*.md"))
-        for md in candidates:
-            rel = f"{rel_course}/{md.relative_to(course_dir).as_posix()}"
-            dest = clone / rel
+        raise PublishError("STUDY_REPO is not configured")
+    # Dry-run is local-only: do not query gh or Git, or expose the remote URL.
+    plan = publish_plan(cfg, course_ids)
+    result = {"courses": course_ids, "files": sorted(plan), "status": "preview"}
+    if dry_run:
+        return result
+    remote = _private_remote(cfg.study_repo)
+    with TemporaryDirectory(prefix="canvas-publish-") as folder:
+        clone = Path(folder) / "repository"
+        _run(["git", "clone", "--quiet", "--", remote, str(clone)])
+        # Git URL rewriting / pushurl must not bypass the checked destination.
+        for args in (
+            ["git", "remote", "get-url", "origin"],
+            ["git", "remote", "get-url", "--push", "origin"],
+        ):
+            if _run(args, cwd=clone).rstrip("/") != remote:
+                raise PublishError("Git rewrote the verified destination; refusing to publish")
+        for rel, src in plan.items():
+            dest = _plain_file(clone, rel)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(md, dest)
-            published.add(rel)
-    if not count:
-        raise PublishError(f"no course folders in {source}")
-
-    # Tool files that vanished from content/ are removed; user files never were
-    # in the record, so they always survive.
-    for rel in sorted(previous - published):
-        path = clone / rel
-        if path.is_file():
-            path.unlink()
-    _prune_empty_dirs(managed)
-    write_text(
-        cfg.content_dir / RECORD_NAME,
-        json.dumps(sorted(published), indent=1) + "\n",
-    )
-
-    _git(clone, "add", "-A")  # everything in the clone goes: notes, root files, course folders
-    if _git(clone, "diff", "--cached", "--quiet", check=False).returncode == 0:
-        return f"already up to date ({count} classes)"
-    message = f"canvas sync · {count} classes · {date.today().isoformat()}"
-    _git(clone, *_identity_args(clone), "commit", "--quiet", "-m", message)
-    try:
-        _git(clone, "push", "--quiet")
-    except PublishError as exc:
-        raise PublishError(
-            f"{exc} (hint: pushing needs git credentials for the host — "
-            "`gh auth setup-git` configures the GitHub CLI as a helper)"
-        ) from exc
-    return f"pushed {count} classes"
+            shutil.copyfile(src, dest)
+        paths = sorted(plan)
+        for start in range(0, len(paths), 64):
+            _run(["git", "add", "--", *paths[start : start + 64]], cwd=clone)
+        staged = _run(["git", "diff", "--cached", "--name-only", "-z"], cwd=clone).split("\0")
+        staged = {path for path in staged if path}
+        if not staged.issubset(plan):
+            raise PublishError("unexpected staged paths; refusing to commit")
+        if not staged:
+            result["status"] = "unchanged"
+            return result
+        _run(
+            [
+                "git",
+                "-c",
+                "user.name=canvas-reader",
+                "-c",
+                "user.email=canvas-reader@users.noreply.github.com",
+                "commit",
+                "--quiet",
+                "-m",
+                f"canvas publish · {date.today().isoformat()}",
+            ],
+            cwd=clone,
+        )
+        _private_remote(cfg.study_repo)  # verify again immediately before upload
+        _run(["git", "push", "--quiet", "origin", "HEAD"], cwd=clone)
+        result["status"] = "pushed"
+    return result

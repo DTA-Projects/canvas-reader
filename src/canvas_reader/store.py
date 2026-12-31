@@ -8,11 +8,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import find_dotenv, load_dotenv
 
@@ -37,8 +39,8 @@ class ConfigError(Exception):
 @dataclass(frozen=True)
 class Config:
     host: str  # e.g. https://school.instructure.com
-    token: str | None  # API token (Option A)
-    cookie: str | None  # full Cookie header value (Option B)
+    token: str | None = field(repr=False)  # API token (Option A)
+    cookie: str | None = field(repr=False)  # full Cookie header value (Option B)
     content_dir: Path
     textbooks_dir: Path | None = None  # optional shared folder of course textbooks
     study_repo: str | None = None  # optional private repo receiving Markdown copies
@@ -61,7 +63,35 @@ def cookie_header(value: str) -> str:
     return f"_canvas_session={value}"
 
 
-def load_config() -> Config:
+def https_origin(url: str) -> tuple[str, int]:
+    """Validate an HTTPS destination and return its normalized host and port."""
+    try:
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or any(c.isspace() or ord(c) < 32 for c in url)
+            or "\\" in url
+        ):
+            raise ValueError
+        return parsed.hostname.lower(), parsed.port if parsed.port is not None else 443
+    except ValueError:
+        raise ConfigError("expected a valid HTTPS URL without embedded credentials") from None
+
+
+def normalize_host(host: str) -> str:
+    if "://" not in host:
+        host = "https://" + host
+    https_origin(host)
+    parsed = urlsplit(host)
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ConfigError("CANVAS_HOST must be an HTTPS origin, without a path, query or fragment")
+    return host.rstrip("/")
+
+
+def load_config(*, require_auth: bool = True) -> Config:
     """Read credentials from the process environment, then from .env.
 
     find_dotenv(usecwd=True) walks up from the working directory — plain
@@ -79,21 +109,19 @@ def load_config() -> Config:
     study_repo = os.environ.get("STUDY_REPO", "").strip()
 
     problems = []
-    if not host:
+    if require_auth and not host:
         problems.append("CANVAS_HOST is not set (run `canvas init`)")
     for name, value in (("CANVAS_API_TOKEN", token), ("CANVAS_SESSION", session)):
-        if value and _is_placeholder(value):
+        if require_auth and value and _is_placeholder(value):
             problems.append(f"{name} still holds a placeholder — fill it in or delete the line")
-    if not token and not session:
+    if require_auth and not token and not session:
         problems.append(
             "no credentials: set CANVAS_API_TOKEN or CANVAS_SESSION (README → Authentication)"
         )
     if problems:
         raise ConfigError("; ".join(problems))
 
-    if not host.startswith(("http://", "https://")):
-        host = "https://" + host
-    host = host.rstrip("/")
+    host = normalize_host(host) if require_auth else host
 
     return Config(
         host=host,
@@ -136,7 +164,10 @@ def atomic_output(path: Path) -> Iterator[Path]:
     os.replace() is atomic on all three platforms and dodges Windows file locks.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".part")
+    # A unique, owner-only temporary file avoids races and symlink following.
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".part", dir=path.parent)
+    os.close(fd)
+    tmp = Path(name)
     try:
         yield tmp
         os.replace(tmp, path)
@@ -188,12 +219,8 @@ def write_env_file(path: Path, host: str, token: str | None, session: str | None
         "# WSL: /mnt/z/Textbooks) — agents read PDFs from here",
         "# TEXTBOOKS_DIR=",
         "",
-        "# Optional: private repo that receives each course's Markdown after sync",
+        "# Optional: private GitHub repo for explicit canvas publish commands",
         "# STUDY_REPO=https://github.com/you/study-materials.git",
         "",
     ]
-    write_text(path, "\n".join(lines))
-    try:
-        os.chmod(path, 0o600)
-    except OSError:  # Windows has its own permission model
-        pass
+    write_text(path, "\n".join(lines))  # atomic_output creates a private temp file on POSIX

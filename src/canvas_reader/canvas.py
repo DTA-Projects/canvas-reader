@@ -8,12 +8,12 @@ from __future__ import annotations
 import re
 import time
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
 from . import __version__
-from .store import Config, atomic_output
+from .store import Config, ConfigError, atomic_output, https_origin, normalize_host
 
 API = "/api/v1"
 
@@ -49,10 +49,9 @@ def next_link(header: str) -> str | None:
     return None
 
 
-def _endpoint(url: str, host: str) -> str:
-    """Short, credential-free label for an error message: path + query, no host."""
-    path = url.removeprefix(host) or url
-    return path.split("#")[0]
+def _endpoint(url: str) -> str:
+    """Short endpoint label without query strings or host."""
+    return urlsplit(url).path or "/"
 
 
 def _error_message(response: requests.Response) -> str:
@@ -77,6 +76,7 @@ class Canvas:
 
     def __init__(self, cfg: Config, sleep=time.sleep, timeout: float | tuple = (10, 120)) -> None:
         self.cfg = cfg
+        self.origin = https_origin(normalize_host(cfg.host))
         self._sleep = sleep
         self._timeout = timeout
         self.http = requests.Session()
@@ -90,7 +90,10 @@ class Canvas:
         The boundary check requires an exact origin match, so neither
         `school.instructure.com.evil.example` nor a scheme change can qualify.
         """
-        if not (url == self.cfg.host or url.startswith(self.cfg.host + "/")):
+        try:
+            if https_origin(url) != self.origin:
+                return {}
+        except ConfigError:
             return {}
         if self.cfg.token:
             return {"Authorization": f"Bearer {self.cfg.token}"}
@@ -113,13 +116,27 @@ class Canvas:
 
     @staticmethod
     def _is_rate_limit(response: requests.Response) -> bool:
-        return response.status_code in (403, 429) and "rate limit" in (response.text or "").lower()
+        return response.status_code == 429 or (
+            response.status_code == 403 and "rate limit" in (response.text or "").lower()
+        )
 
     def _get(self, url: str) -> requests.Response:
         """GET with auth, honest error classes, and backoff. Returns a JSON response."""
-        attempt = 0
+        attempt = redirects = 0
         while True:
-            response = self.http.get(url, headers=self._headers(url), timeout=self._timeout)
+            self._validate_url(url, same_origin=True)
+            self.http.cookies.clear()
+            response = self.http.get(
+                url, headers=self._headers(url), timeout=self._timeout, allow_redirects=False
+            )
+            if response.is_redirect:
+                location = response.headers.get("Location")
+                response.close()
+                redirects += 1
+                if not location or redirects > MAX_REDIRECTS:
+                    raise CanvasError("invalid or excessive API redirects")
+                url = urljoin(url, location)
+                continue
             if response.status_code == 401:
                 raise self._auth_error("HTTP 401")
             if self._is_rate_limit(response):
@@ -141,13 +158,28 @@ class Canvas:
                 continue
             if not response.ok:
                 raise CanvasError(
-                    f"{_error_message(response)}  [{_endpoint(url, self.cfg.host)}]",
+                    f"{_error_message(response)}  [{_endpoint(url)}]",
                     response.status_code,
                 )
             if "text/html" in response.headers.get("Content-Type", ""):
                 raise self._auth_error("got a login page instead of JSON")
             self._respect_quota(response)
             return response
+
+    def _validate_url(self, url: str, *, same_origin: bool) -> None:
+        try:
+            origin = https_origin(url)
+        except ConfigError:
+            raise CanvasError("refusing an invalid or non-HTTPS destination") from None
+        if same_origin and origin != self.origin:
+            raise CanvasError("refusing an API request outside the configured Canvas origin")
+
+    @staticmethod
+    def _json(response: requests.Response):
+        try:
+            return response.json()
+        except ValueError:
+            raise CanvasError("Canvas returned invalid JSON") from None
 
     def _respect_quota(self, response: requests.Response) -> None:
         remaining = response.headers.get("X-Rate-Limit-Remaining")
@@ -164,22 +196,31 @@ class Canvas:
         """GET a collection, following Link-header pagination to the end."""
         url = self.cfg.host + path
         items: list[dict] = []
+        seen: set[str] = set()
         while url:
+            if url in seen:
+                raise CanvasError("pagination loop detected")
+            seen.add(url)
             response = self._get(url)
-            page = response.json()
+            page = self._json(response)
             if not isinstance(page, list):
                 raise CanvasError(f"expected a list from {path}, got {type(page).__name__}")
+            if not all(isinstance(item, dict) for item in page):
+                raise CanvasError(f"expected objects in list from {path}")
             items.extend(page)
-            url = next_link(response.headers.get("Link", ""))
+            link = next_link(response.headers.get("Link", ""))
+            url = urljoin(response.url, link) if link else None
         return items
 
     def get_obj(self, path: str) -> dict:
-        data = self._get(self.cfg.host + path).json()
+        data = self._json(self._get(self.cfg.host + path))
         if not isinstance(data, dict):
             raise CanvasError(f"expected an object from {path}, got {type(data).__name__}")
         return data
 
-    def download(self, url: str, dest: Path, magic: bytes | None = None) -> None:
+    def download(
+        self, url: str, dest: Path, magic: bytes | None = None, expected_size: int | None = None
+    ) -> None:
         """Download a file, following redirects BY HAND.
 
         Canvas 302s to a pre-signed CDN/S3 URL. Auth headers are rebuilt per hop
@@ -188,6 +229,8 @@ class Canvas:
         is committed into place.
         """
         for _ in range(MAX_REDIRECTS):
+            self._validate_url(url, same_origin=False)
+            self.http.cookies.clear()
             response = self.http.get(
                 url,
                 headers=self._headers(url),
@@ -212,7 +255,7 @@ class Canvas:
                         "and rerun (sync resumes)"
                     )
                 if not response.ok:
-                    label = _endpoint(url, self.cfg.host).split("?")[0]
+                    label = _endpoint(url).split("?")[0]
                     raise CanvasError(
                         f"download failed: HTTP {response.status_code}  [{label}]",
                         response.status_code,
@@ -224,8 +267,11 @@ class Canvas:
                         for chunk in response.iter_content(chunk_size=1 << 16):
                             if chunk:
                                 fh.write(chunk)
+                    if expected_size is not None and tmp.stat().st_size != expected_size:
+                        raise CanvasError("download size differs from Canvas metadata")
                     if magic:
-                        head = tmp.read_bytes()[: len(magic)]
+                        with tmp.open("rb") as fh:
+                            head = fh.read(len(magic))
                         if head != magic:
                             want = magic.decode("ascii", "replace")
                             raise CanvasError(

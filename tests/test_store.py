@@ -189,3 +189,20 @@ class TestWrites:
         assert 'CANVAS_HOST="https://s.instructure.com"' in text
         assert 'CANVAS_API_TOKEN="tok"' in text
         assert "CANVAS_SESSION" not in text
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "http://school.example",
+        "https://school.example/courses/1",
+        "https://user:password@school.example",
+        "https://school.example?x=y",
+        "https://school.example#x",
+    ],
+)
+def test_insecure_or_non_origin_host_rejected(host):
+    from canvas_reader.store import normalize_host
+
+    with pytest.raises(ConfigError):
+        normalize_host(host)

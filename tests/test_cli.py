@@ -76,7 +76,7 @@ MODULE = {
 }
 
 
-def _mock_canvas(rsps, *, tiny_pdf):
+def _mock_canvas(rsps, *, tiny_pdf, updated_at="2026-09-01T12:00:00Z"):
     _add(rsps, f"{HOST}/api/v1/courses", json=[COURSE])
     _add(
         rsps,
@@ -86,6 +86,7 @@ def _mock_canvas(rsps, *, tiny_pdf):
                 "id": 55,
                 "display_name": "Sample Book.pdf",
                 "size": len(tiny_pdf),
+                "updated_at": updated_at,
                 "url": f"{HOST}/files/55/download",
             }
         ],
@@ -176,7 +177,8 @@ class TestSync:
                 "slug": "101-sample-course",
                 "pages": 2,
                 "files": 1,
-                "warnings": [],
+                "warnings": ["PDF 55 has no extractable text (possibly scanned)"],
+                "status": "complete",
             }
         ]
 
@@ -202,7 +204,7 @@ class TestSync:
 
         pdf = course_dir / "files" / "sample-book.pdf"
         assert pdf.read_bytes().startswith(b"%PDF-")
-        assert pdf.with_suffix(".txt").exists()
+        assert pdf.with_suffix(".pdf.txt").exists()
 
         manifest = load_manifest(env / "content")
         assert manifest["courses"]["101"]["name"] == "Sample Course"
@@ -356,3 +358,86 @@ class TestStatus:
     def test_status_empty(self, env, capsys):
         assert main(["status"]) == 0
         assert "Nothing synced yet" in capsys.readouterr().out
+
+
+@responses.activate
+def test_same_size_updated_file_is_downloaded(env, tiny_pdf, capsys):
+    _mock_canvas(responses, tiny_pdf=tiny_pdf)
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+    responses.reset()
+    _mock_canvas(responses, tiny_pdf=tiny_pdf, updated_at="2026-09-03T12:00:00Z")
+    assert main(["sync"]) == 0
+    assert any("/files/55/download" in c.request.url for c in responses.calls)
+
+
+@responses.activate
+def test_completed_course_survives_later_failure(env, tiny_pdf, capsys):
+    _mock_canvas(responses, tiny_pdf=tiny_pdf)
+    responses.replace(
+        responses.GET,
+        f"{HOST}/api/v1/courses",
+        json=[COURSE, {**COURSE, "id": 202, "name": "Another Course"}],
+    )
+    _add(responses, f"{HOST}/api/v1/courses/202", status=401, json={})
+    assert main(["sync", "--json"]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert [r["status"] for r in result] == ["complete", "failed"]
+    manifest = load_manifest(env / "content")
+    assert manifest["courses"]["101"]["sync_state"] == "complete"
+    assert manifest["courses"]["202"]["sync_state"] == "failed"
+
+
+@responses.activate
+def test_renamed_course_reuses_folder(env, tiny_pdf, capsys):
+    _mock_canvas(responses, tiny_pdf=tiny_pdf)
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+    responses.reset()
+    _mock_canvas(responses, tiny_pdf=tiny_pdf)
+    responses.replace(responses.GET, f"{HOST}/api/v1/courses", json=[{**COURSE, "name": "Renamed"}])
+    assert main(["sync"]) == 0
+    assert list((env / "content" / "courses").iterdir()) == [
+        env / "content" / "courses" / "101-sample-course"
+    ]
+
+
+def test_status_does_not_require_credentials(env, monkeypatch, capsys):
+    monkeypatch.delenv("CANVAS_SESSION")
+    monkeypatch.delenv("CANVAS_HOST")
+    assert main(["status"]) == 0
+    assert "Nothing synced yet" in capsys.readouterr().out
+
+
+@responses.activate
+def test_failed_page_body_is_partial(env, tiny_pdf, capsys):
+    _mock_canvas(responses, tiny_pdf=tiny_pdf)
+    responses.replace(responses.GET, f"{HOST}/api/v1/courses/101/pages", json=[{"url": "week-1"}])
+    _add(responses, f"{HOST}/api/v1/courses/101/pages/week-1", status=403, json={})
+    assert main(["sync", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)[0]["status"] == "partial"
+    entry = load_manifest(env / "content")["courses"]["101"]
+    assert entry["sync_state"] == "partial"
+    assert "synced_at" not in entry
+
+
+@responses.activate
+def test_books_only_does_not_overstate_full_sync_freshness(env, tiny_pdf, capsys):
+    _mock_canvas(responses, tiny_pdf=tiny_pdf)
+    assert main(["sync", "--books-only"]) == 0
+    capsys.readouterr()
+    entry = load_manifest(env / "content")["courses"]["101"]
+    assert entry["sync_state"] == "books-only"
+    assert "synced_at" not in entry
+    assert entry["books_synced_at"]
+
+
+def test_page_name_collisions_remain_distinct_and_stable(tmp_path):
+    from canvas_reader.sync import _write_pages
+
+    entry = {}
+    pages = [{"url": "week_1", "body": "First"}, {"url": "week-1", "body": "Second"}]
+    kwargs = {"host": HOST, "course_id": 101, "file_targets": {}, "force": False}
+    names = _write_pages(pages, tmp_path, entry, **kwargs)
+    assert len(set(names.values())) == 2
+    assert _write_pages(list(reversed(pages)), tmp_path, entry, **kwargs) == names

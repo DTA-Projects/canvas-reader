@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 from markdownify import markdownify as _markdownify
 from pypdf import PdfReader
+
+from .store import write_text
 
 
 def html_to_markdown(html: str) -> str:
@@ -35,19 +38,29 @@ def rewrite_links(
     Links that don't match (assignments, external tools, ...) stay absolute so
     they still open Canvas in a browser.
     """
-    for path, local in page_targets.items():
-        for prefix in (host, ""):
-            pattern = re.compile(re.escape(prefix + path) + r"(?![A-Za-z0-9._-])")
-            text = pattern.sub(lambda _m, loc=local: loc, text)
 
-    for file_id, local in file_targets.items():
-        pattern = re.compile(
-            rf"(?:{re.escape(host)})?(?:/courses/\d+)?/files/{file_id}(?![0-9])"
-            rf"(?:/download)?[^\s)\]\"'#]*"
-        )
-        text = pattern.sub(lambda _m, loc=local: loc, text)
+    def rewrite(match: re.Match[str]) -> str:
+        target = match[1]
+        if not target or (not target.startswith(("/", "https://", "http://"))):
+            return match[0]
+        try:
+            parsed = urlsplit(urljoin(host + "/", target))
+            origin = urlsplit(host)
+        except ValueError:
+            return match[0]
+        if (parsed.scheme, parsed.netloc) != (origin.scheme, origin.netloc):
+            return match[0]
+        local = page_targets.get(parsed.path)
+        if local is None:
+            file_match = re.fullmatch(r"(?:/courses/\d+)?/files/(\d+)(?:/[^?#]*)?", parsed.path)
+            if file_match:
+                local = file_targets.get(int(file_match[1]))
+        if local:
+            return "](" + local + ("#" + parsed.fragment if parsed.fragment else "")
+        # Keep unmatched root-relative Canvas destinations usable online.
+        return "](" + urljoin(host + "/", target) if target.startswith("/") else match[0]
 
-    return text
+    return re.sub(r"\]\(([^\s)]+)", rewrite, text)
 
 
 def extract_pdf_text(pdf: Path) -> Path | None:
@@ -60,8 +73,8 @@ def extract_pdf_text(pdf: Path) -> Path | None:
         reader = PdfReader(pdf)
         parts = [(page.extract_text() or "") for page in reader.pages]
         text = "\n\n".join(part for part in parts if part)
-        sidecar = pdf.with_suffix(".txt")
-        sidecar.write_text(text, encoding="utf-8", newline="\n")
+        sidecar = pdf.with_suffix(".pdf.txt")
+        write_text(sidecar, text)
         return sidecar
     except Exception:  # corrupt or exotic PDFs must not kill a sync
         return None

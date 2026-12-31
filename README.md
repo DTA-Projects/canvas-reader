@@ -1,6 +1,6 @@
 # canvas-reader
 
-Download a Canvas course and open `modules.md` to follow the same reading order you see in Canvas. Course pages are saved as Markdown. PDFs go in `files/` alongside a plain text copy you can search.
+Download a Canvas course and open `modules.md` to follow the same reading order you see in Canvas. Course pages are saved as Markdown. PDFs go in `files/` alongside a `.pdf.txt` text copy when extraction succeeds. Scanned PDFs may contain no searchable text.
 
 Assignments, quizzes and external tools still open in Canvas. If you're going to be offline, check that the readings you need open locally first.
 
@@ -40,7 +40,7 @@ Enter your school's Canvas address, such as `https://school.instructure.com`. Le
 Use a login method your school permits.
 
 1. **API token**. Choose `1` if you have a personal Canvas access token. You can manage tokens under **Account → Settings → Approved Integrations**.
-2. **Browser session**. Choose `2` if you use an existing Canvas session. The prompt expects only the value of `_canvas_session` for your Canvas domain. In Firefox, look under **Storage → Cookies** in the developer tools. In Chrome or Edge, look under **Application → Cookies**. The value is visible as you type.
+2. **Browser session**. Choose `2` if you use an existing Canvas session. The prompt expects only the value of `_canvas_session` for your Canvas domain. In Firefox, look under **Storage → Cookies** in the developer tools. In Chrome or Edge, look under **Application → Cookies**. The value is hidden as you type. Prefer an API token when your institution permits it.
 
 Once setup finishes, check the account and find the course ID.
 
@@ -67,16 +67,18 @@ Once you have checked the local copy, you are ready to study offline. Continue b
 
 ## Updating your courses
 
-Run `canvas sync 12345` again from the same folder when the instructor posts new material. The manifest in `content/manifest.json` tracks earlier downloads. To update all active student courses, omit the ID.
+Run `canvas sync 12345` again from the same folder when the instructor posts new material. The manifest in `content/manifest.json` tracks earlier downloads. A file is skipped only when its name, size, and Canvas modification metadata agree with the local cache; files without modification metadata are downloaded again. A renamed course keeps its original cache folder. To update all active student courses, omit the ID.
 
 | Command | When to use it |
 | --- | --- |
 | `canvas sync "Organic Chemistry"` | Matches part of a name or code. More than one course can match. |
-| `canvas sync --books-only` | Download just the PDF textbooks. |
+| `canvas sync --books-only` | Download PDF files only (including handouts). |
 | `canvas sync 12345 --force` | Replace a missing or damaged download even if the source hasn't changed. |
 | `canvas status` | Check the last sync and local page and PDF counts. |
 
-For scripts, `whoami`, `list`, `sync` and `status` accept `--json`. Exit codes are `0` for success, `1` for a general error or rate limit, `2` for authentication failure and `3` for a configuration problem. An optional publishing failure is reported as a warning and may still return `0`; check the output separately before assuming the remote is current.
+For scripts, `whoami`, `list`, `sync`, `status` and `publish` accept `--json`. Sync results identify each course as `complete`, `partial` or `failed`. Exit codes are `0` for success, `1` for a partial sync, general error or rate limit, `2` for authentication failure, `3` for a configuration problem, and `130` for interruption. Authentication and rate-limit failures stop the remaining courses; other course failures are reported separately. Completed courses are checkpointed immediately.
+
+`canvas status` works without Canvas credentials and reports the last completed full sync separately from PDF-only refreshes. A failed or interrupted refresh can leave a mixture of old and new files. Do not treat the last successful timestamp or local file counts as proof that a course is current. Removed source files may remain locally for reference; use the current module index and manifest to identify the latest pages.
 
 ## Settings
 
@@ -87,18 +89,32 @@ Edit `.env` to change an existing setup. Environment variables take precedence o
 | `CANVAS_HOST` | Your institution's HTTPS Canvas base URL, without a course path. |
 | `CONTENT_DIR` | Change the download folder from `./content`. Relative paths are resolved from the working directory; a custom directory may not be covered by the project's ignore rules. |
 | `TEXTBOOKS_DIR` | Point to an existing textbook folder. Run `canvas status` to check the path. |
-| `STUDY_REPO` | Enable [publishing to a private repository](#study-materials-private-github-repo). |
+| `STUDY_REPO` | Configure the destination for [explicit publishing to a private repository](#study-materials-private-github-repo). |
 
 ## Study materials (private GitHub repo)
 
+Publishing is optional. `canvas sync` always stays local, even if `STUDY_REPO` is configured.
+
 > [!WARNING]
-> Publishing is optional. Leave `STUDY_REPO` unset unless you have permission to store the course Markdown remotely. The CLI accepts a Git remote without verifying that it is private. Verify the destination yourself before enabling this option.
+> Only publish course Markdown if your institution permits remote storage. A private repository is not the same as local-only storage; review the actual generated documents for identifying details and sensitive links.
 
-Set up Git authentication and check the intended remote and its visibility. The working copy lives in `content/.study-materials/`. Under its `canvas/` directory, each course has its own syllabus, module list and pages. This feature copies Markdown, not the downloaded PDF files.
+1. Install Git and the [GitHub CLI](https://cli.github.com/). Run `gh auth login` and configure Git authentication for your private GitHub repository.
+2. Set `STUDY_REPO` in `.env` to its HTTPS or SSH GitHub repository URL (without embedded credentials).
+3. Complete a full course sync. Preview the exact generated Markdown paths, then publish only after reviewing the files.
 
-Every successful sync attempts to publish Markdown from **all courses currently cached locally**, even if you selected just one course or used `--books-only`. The publisher stages all changes in its working copy, so do not use that directory as a general-purpose Git checkout or store secrets there. Keep handwritten notes in a separate, intentionally managed location. The next sync can overwrite generated pages or remove files tracked by its local `.study-materials.json` record. Review the scope and your institution's rules before enabling remote publishing.
+```sh
+canvas sync 12345
+canvas publish 12345 --dry-run
+canvas publish 12345
+```
 
-If you see `publish failed`, check the local course folder first. A Git error can leave your local copy up to date while the remote is still missing the changes.
+Replace `12345` with a cached course ID. To publish every cached course intentionally, use `canvas publish --all --dry-run` followed by `canvas publish --all`. The preview is local and does not verify visibility; the actual publish checks through `gh` that the repository is private before cloning and again before pushing. An unknown, public, or internal destination is rejected.
+
+Only the selected, successfully full-synced courses' recorded pages, syllabus and module index are copied into the remote's `canvas/` subtree. These generated paths can be replaced; keep handwritten notes elsewhere. Other files, PDFs, and unrecorded local Markdown are not staged. Removed pages are not automatically deleted from the remote; remove obsolete material deliberately.
+
+**Upgrading from automatic publishing:** run a new full sync before publishing. The old `content/.study-materials/` checkout and `.study-materials.json` are left untouched. The new publisher uses a disposable checkout, so existing local notes and unpushed commits are not uploaded or discarded. Review and migrate those notes yourself. Older PDFs may still have legacy `.txt` sidecars; current syncs use `.pdf.txt` to avoid collisions with downloaded text files.
+
+A publish failure exits nonzero without changing the local Canvas cache. Correct the reported problem and rerun the explicit publish command.
 
 ## Using with OpenCode
 
@@ -107,7 +123,7 @@ git clone https://github.com/DTA-Projects/canvas-reader.git
 cd canvas-reader
 ```
 
-Complete [the first sync](#download-one-course) here, then start `opencode`. The repository includes `AGENTS.md`, a Canvas skill and a `/sync` command. For a single course, use `canvas sync 12345` directly from the terminal (replace the ID). The included OpenCode command currently runs an all-course sync before handling an optional course argument, so do not use it for a restricted sync. Try asking which page mentions the midterm and have it link to the source so you can check the answer.
+Complete [the first sync](#download-one-course) here, then start `opencode`. The repository includes `AGENTS.md`, a Canvas skill and a `/sync` command. For a single course, use `canvas sync 12345` directly from the terminal (replace the ID). The included `/sync` command resolves the requested scope first and never publishes. OpenCode may ask permission before running the sync. Try asking which page mentions the midterm and have it link to the source so you can check the answer.
 
 You can search the downloaded files yourself without OpenCode. If you use a hosted model, review what your client sends to the provider before giving it access to course material.
 
@@ -129,6 +145,7 @@ Keep your old setup until you've checked the new downloads. Run `canvas init` in
 | Rate limit | Wait a few minutes and repeat the same command. |
 | `CERTIFICATE_VERIFY_FAILED` | Ask your institution's IT team for its trusted CA bundle and configuration instructions; do not disable certificate verification. |
 | Invalid PDF | Check your login, then sync the course with `--force`. |
+| Publish rejected | Verify GitHub CLI login, private repository visibility, and Git access. Run the preview again. |
 
 For a bug report, include the failing endpoint with personal details removed. See [Security](SECURITY.md) for private reports and [Contributing](CONTRIBUTING.md) for the offline test suite.
 

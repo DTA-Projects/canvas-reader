@@ -3,6 +3,32 @@
 All notable changes to this project are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/); versioning: [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Sync is local-only. Publish generated Markdown explicitly with `canvas publish <id>`
+  or `canvas publish --all` after previewing with `--dry-run`. Actual publishing
+  verifies private GitHub visibility with `gh`, uses a disposable checkout, stages
+  only manifest-backed Markdown and fails nonzero on errors. Old checkouts and
+  remote files are not automatically removed.
+- Full sync checkpoints each course and reports complete, partial or failed results.
+  PDF-only refresh timestamps are tracked separately; local status no longer requires
+  credentials. Existing course folders survive renames.
+- File reuse requires modification metadata and local size consistency; pages compare
+  freshly rendered content. PDF sidecars use `.pdf.txt` and extraction failures are
+  reported.
+- Extracted synchronization orchestration from the CLI. CI uses the locked dependency
+  set and read-only repository permissions.
+
+### Fixed
+
+- Require HTTPS and same-origin API pagination/redirects; reject downgrade downloads
+  and pagination cycles. Hide session input and validate entered credentials before saving.
+- OpenCode resolves the requested sync scope before running any command and preserves
+  the actual exit code. Agent publishing is no longer permitted by the project settings.
+- Correct syllabus page paths and reject incomplete downloads before replacing files.
+
 ## [0.1.0] — 2026-10-04
 
 ### Added

@@ -230,3 +230,72 @@ class TestDownload:
         )
         with pytest.raises(RateLimited):
             client.download(f"{HOST}/files/7/download", tmp_path / "x.pdf")
+
+
+@responses.activate
+def test_api_rejects_cross_origin_redirect(client):
+    responses.add(
+        responses.GET,
+        f"{HOST}/api/v1/courses",
+        status=302,
+        headers={"Location": "https://other.example.org/api/v1/courses"},
+    )
+    with pytest.raises(CanvasError, match="outside"):
+        client.get_list("/api/v1/courses")
+    assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_pagination_rejects_cross_origin(client):
+    responses.add(
+        responses.GET,
+        f"{HOST}/api/v1/courses",
+        json=[],
+        headers={"Link": '<https://other.example.org/page2>; rel="next"'},
+    )
+    with pytest.raises(CanvasError, match="outside"):
+        client.get_list("/api/v1/courses")
+    assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_pagination_loop_rejected(client):
+    responses.add(
+        responses.GET,
+        f"{HOST}/api/v1/courses",
+        json=[],
+        headers={"Link": f'<{HOST}/api/v1/courses>; rel="next"'},
+    )
+    with pytest.raises(CanvasError, match="loop"):
+        client.get_list("/api/v1/courses")
+
+
+@responses.activate
+def test_download_rejects_http_downgrade(client, tmp_path):
+    responses.add(
+        responses.GET,
+        f"{HOST}/files/7/download",
+        status=302,
+        headers={"Location": "http://cdn.example.org/book.pdf"},
+    )
+    with pytest.raises(CanvasError, match="non-HTTPS"):
+        client.download(f"{HOST}/files/7/download", tmp_path / "book.pdf")
+    assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_download_size_mismatch_keeps_existing_file(client, tmp_path):
+    dest = tmp_path / "book.pdf"
+    dest.write_bytes(b"old")
+    responses.add(responses.GET, f"{HOST}/book.pdf", body=b"%PDF-short")
+    with pytest.raises(CanvasError, match="size differs"):
+        client.download(f"{HOST}/book.pdf", dest, expected_size=100)
+    assert dest.read_bytes() == b"old"
+
+
+@responses.activate
+def test_429_without_message_backs_off(client):
+    responses.add(responses.GET, f"{HOST}/api/v1/courses", status=429, body="busy")
+    responses.add(responses.GET, f"{HOST}/api/v1/courses", json=[])
+    assert client.get_list("/api/v1/courses") == []
+    assert client.sleeps == [2]
