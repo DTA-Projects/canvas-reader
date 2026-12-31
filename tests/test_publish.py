@@ -1,7 +1,4 @@
-"""Publishing: Markdown mirror → private study repo (local bare repo stand-in).
-
-Everything runs offline — the "GitHub" remote is a bare repo in tmp_path.
-"""
+"""Publishing security and offline Git integration (no real GitHub or credentials)."""
 
 from __future__ import annotations
 
@@ -11,31 +8,37 @@ from pathlib import Path
 import pytest
 import responses
 
+from canvas_reader import publish
 from canvas_reader.cli import main
-from canvas_reader.publish import CLONE_NAME, SUBTREE, PublishError, publish_markdown
-from canvas_reader.store import Config
+from canvas_reader.publish import PublishError, publish_markdown
+from canvas_reader.store import Config, save_manifest
 
 HOST = "https://school.instructure.com"
 
 
 def _cfg(content_dir: Path, study_repo: Path | None = None) -> Config:
-    return Config(
-        host=HOST,
-        token=None,
-        cookie="_canvas_session=test-cookie",
-        content_dir=content_dir,
-        study_repo=str(study_repo) if study_repo else None,
-    )
+    return Config(HOST, None, None, content_dir, study_repo=str(study_repo) if study_repo else None)
 
 
 def _make_content(content: Path) -> None:
-    course = content / "courses" / "101-sample-course"
-    (course / "pages").mkdir(parents=True)
-    (course / "README.md").write_text("# Sample Course\n", encoding="utf-8")
-    (course / "modules.md").write_text("# Modules\n", encoding="utf-8")
-    (course / "pages" / "week-1.md").write_text("## Week 1\n", encoding="utf-8")
-    (course / "files").mkdir()
-    (course / "files" / "book.pdf").write_bytes(b"%PDF-1.4 fake textbook")
+    manifest = {"courses": {}}
+    for cid in ("101", "202"):
+        slug = f"{cid}-sample-course"
+        course = content / "courses" / slug
+        (course / "pages").mkdir(parents=True)
+        (course / "README.md").write_text("# Sample Course\n", encoding="utf-8")
+        (course / "modules.md").write_text("# Modules\n", encoding="utf-8")
+        (course / "pages" / "week-1.md").write_text("## Week 1\n", encoding="utf-8")
+        (course / "pages" / "unmanaged.md").write_text("private note", encoding="utf-8")
+        (course / "files").mkdir()
+        (course / "files" / "book.pdf").write_bytes(b"%PDF-1.4 fake textbook")
+        manifest["courses"][cid] = {
+            "slug": slug,
+            "sync_state": "complete",
+            "synced_at": "2026-10-01",
+            "pages": {"week-1": {"name": "week-1.md"}},
+        }
+    save_manifest(content, manifest)
 
 
 def _remote_files(bare: Path) -> set[str]:
@@ -48,104 +51,125 @@ def _remote_files(bare: Path) -> set[str]:
     return set(out.stdout.splitlines())
 
 
-def _remote_commits(bare: Path) -> int:
-    out = subprocess.run(
-        ["git", f"--git-dir={bare}", "rev-list", "--count", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return int(out.stdout.strip())
+@pytest.fixture
+def local_cfg(tmp_path, study_remote, monkeypatch):
+    content = tmp_path / "content"
+    _make_content(content)
+    # Only the visibility preflight is mocked; real local git exercises clone/stage/push.
+    monkeypatch.setattr(publish, "_private_remote", lambda url: url)
+    return _cfg(content, study_remote)
 
 
-class TestPublish:
-    def test_disabled_without_study_repo(self, tmp_path):
-        assert publish_markdown(_cfg(tmp_path / "content")) is None
-
-    def test_pushes_markdown_only_and_preserves_notes(self, tmp_path, study_remote):
-        _make_content(tmp_path / "content")
-        status = publish_markdown(_cfg(tmp_path / "content", study_remote))
-        assert status == "pushed 1 classes"
-        files = _remote_files(study_remote)
-        assert files == {
-            "Calculus/My Notes.md",  # handwritten note, untouched
-            "canvas/101-sample-course/README.md",
-            "canvas/101-sample-course/modules.md",
-            "canvas/101-sample-course/pages/week-1.md",
-        }
-        assert not any(name.endswith(".pdf") for name in files)  # PDFs never pushed
-
-    def test_second_publish_is_a_noop(self, tmp_path, study_remote):
-        _make_content(tmp_path / "content")
-        cfg = _cfg(tmp_path / "content", study_remote)
-        publish_markdown(cfg)
-        commits = _remote_commits(study_remote)
-        status = publish_markdown(cfg)
-        assert status == "already up to date (1 classes)"
-        assert _remote_commits(study_remote) == commits  # no empty commits
-
-    def test_locally_deleted_page_disappears(self, tmp_path, study_remote):
-        _make_content(tmp_path / "content")
-        cfg = _cfg(tmp_path / "content", study_remote)
-        publish_markdown(cfg)
-        (tmp_path / "content" / "courses" / "101-sample-course" / "pages" / "week-1.md").unlink()
-        publish_markdown(cfg)
-        files = _remote_files(study_remote)
-        assert "canvas/101-sample-course/pages/week-1.md" not in files
-        assert "canvas/101-sample-course/README.md" in files
-        assert "Calculus/My Notes.md" in files
-
-    def test_missing_content_raises_publish_error(self, tmp_path, study_remote):
-        with pytest.raises(PublishError, match="nothing to publish"):
-            publish_markdown(_cfg(tmp_path / "content", study_remote))
-
-    def test_user_files_inside_course_folder_survive(self, tmp_path, study_remote):
-        """Handwritten notes placed inside canvas/<course>/ are never touched."""
-        _make_content(tmp_path / "content")
-        cfg = _cfg(tmp_path / "content", study_remote)
-        publish_markdown(cfg)
-        note = tmp_path / "content" / CLONE_NAME / SUBTREE / "101-sample-course" / "My Notes.md"
-        note.write_text("hand-written\n", encoding="utf-8")
-
-        status = publish_markdown(cfg)
-        assert status == "pushed 1 classes"
-        assert note.read_text(encoding="utf-8") == "hand-written\n"
-        files = _remote_files(study_remote)
-        assert "canvas/101-sample-course/My Notes.md" in files  # rode along
-        assert "canvas/101-sample-course/pages/week-1.md" in files  # tool files intact
-
-    def test_files_anywhere_in_clone_are_pushed(self, tmp_path, study_remote):
-        """Anything dropped into the clone — even at its root — reaches GitHub."""
-        _make_content(tmp_path / "content")
-        cfg = _cfg(tmp_path / "content", study_remote)
-        publish_markdown(cfg)
-        root_file = tmp_path / "content" / CLONE_NAME / "Cross Course Overview.md"
-        root_file.write_text("# Overview\n", encoding="utf-8")
-
-        assert publish_markdown(cfg) == "pushed 1 classes"
-        assert "Cross Course Overview.md" in _remote_files(study_remote)
-
-    def test_unreachable_remote_raises_publish_error(self, tmp_path):
-        _make_content(tmp_path / "content")
-        bad = tmp_path / "no-such-remote.git"
-        with pytest.raises(PublishError, match="clone"):
-            publish_markdown(_cfg(tmp_path / "content", bad))
+def test_missing_study_repo(tmp_path):
+    with pytest.raises(PublishError, match="not configured"):
+        publish_markdown(_cfg(tmp_path), ["101"])
 
 
-class TestSyncAutoPublish:
-    @responses.activate
-    def test_sync_pushes_afterwards(self, monkeypatch, tmp_path, study_remote, tiny_pdf, capsys):
-        from test_cli import _mock_canvas  # shared end-to-end Canvas mock
+def test_only_selected_generated_markdown_is_pushed(local_cfg, study_remote):
+    old_checkout = local_cfg.content_dir / ".study-materials"
+    old_checkout.mkdir()
+    (old_checkout / "private-note.md").write_text("do not publish", encoding="utf-8")
+    result = publish_markdown(local_cfg, ["101"])
+    assert result["status"] == "pushed"
+    assert _remote_files(study_remote) == {
+        "Calculus/My Notes.md",
+        "canvas/101-sample-course/README.md",
+        "canvas/101-sample-course/modules.md",
+        "canvas/101-sample-course/pages/week-1.md",
+    }
+    assert (old_checkout / "private-note.md").exists()
 
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.setenv("CANVAS_HOST", HOST)
-        monkeypatch.setenv("CANVAS_SESSION", "session-cookie-value")
-        monkeypatch.delenv("CANVAS_API_TOKEN", raising=False)
-        monkeypatch.setenv("CONTENT_DIR", str(tmp_path / "content"))
-        monkeypatch.setenv("STUDY_REPO", str(study_remote))
-        _mock_canvas(responses, tiny_pdf=tiny_pdf)
 
-        assert main(["sync", "--json"]) == 0
-        captured = capsys.readouterr()
-        assert "↑ study-materials: pushed 1 classes" in captured.err
-        assert "canvas/101-sample-course/pages/week-1.md" in _remote_files(study_remote)
+def test_second_publish_is_a_noop(local_cfg):
+    assert publish_markdown(local_cfg, ["101"])["status"] == "pushed"
+    assert publish_markdown(local_cfg, ["101"])["status"] == "unchanged"
+
+
+def test_dry_run_never_invokes_git_or_gh(local_cfg, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("dry run must not invoke external commands")
+
+    monkeypatch.setattr(publish, "_run", unexpected)
+    result = publish_markdown(local_cfg, ["101"], dry_run=True)
+    assert result["status"] == "preview"
+    assert len(result["files"]) == 3
+
+
+def test_missing_generated_page_fails_before_push(local_cfg, study_remote):
+    (local_cfg.content_dir / "courses/101-sample-course/pages/week-1.md").unlink()
+    with pytest.raises(PublishError, match="missing generated files"):
+        publish_markdown(local_cfg, ["101"])
+    assert _remote_files(study_remote) == {"Calculus/My Notes.md"}
+
+
+def test_remote_files_outside_current_plan_are_not_deleted(local_cfg, study_remote):
+    publish_markdown(local_cfg, ["101", "202"])
+    publish_markdown(local_cfg, ["101"])
+    assert "canvas/202-sample-course/pages/week-1.md" in _remote_files(study_remote)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://github.com/a/b",
+        "https://example.com/a/b",
+        "https://user:secret@github.com/a/b",
+        "https://github.com/a/b?token=x",
+        "-x",
+    ],
+)
+def test_invalid_remote_rejected(url):
+    with pytest.raises(PublishError, match="GitHub|github.com"):
+        publish._private_remote(url)
+
+
+@pytest.mark.parametrize("visibility", ["public", "internal", "", "unknown"])
+def test_not_private_rejected(monkeypatch, visibility):
+    monkeypatch.setattr(publish, "_run", lambda *args, **kwargs: visibility)
+    with pytest.raises(PublishError, match="verified private"):
+        publish._private_remote("https://github.com/example/study.git")
+
+
+def test_private_repo_is_verified(monkeypatch):
+    commands = []
+
+    def run(args, **kwargs):
+        commands.append(args)
+        return "private"
+
+    monkeypatch.setattr(publish, "_run", run)
+    url = "git@github.com:example/study.git"
+    assert publish._private_remote(url) == url
+    assert commands == [
+        ["gh", "api", "--hostname", "github.com", "repos/example/study", "--jq", ".visibility"]
+    ]
+
+
+def test_failed_visibility_check_is_closed(monkeypatch):
+    def fail(*args, **kwargs):
+        raise PublishError("unavailable")
+
+    monkeypatch.setattr(publish, "_run", fail)
+    with pytest.raises(PublishError, match="cannot verify"):
+        publish._private_remote("https://github.com/example/study.git")
+
+
+@responses.activate
+def test_sync_never_publishes(monkeypatch, tmp_path, study_remote, tiny_pdf, capsys):
+    from test_cli import _mock_canvas
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CANVAS_HOST", HOST)
+    monkeypatch.setenv("CANVAS_SESSION", "session-cookie-value")
+    monkeypatch.delenv("CANVAS_API_TOKEN", raising=False)
+    monkeypatch.setenv("CONTENT_DIR", str(tmp_path / "content"))
+    monkeypatch.setenv("STUDY_REPO", str(study_remote))
+    _mock_canvas(responses, tiny_pdf=tiny_pdf)
+    assert main(["sync", "--json"]) == 0
+    assert "Publishing is separate" in capsys.readouterr().err
+    assert _remote_files(study_remote) == {"Calculus/My Notes.md"}
+    monkeypatch.setattr(publish, "_private_remote", lambda url: url)
+    assert main(["publish", "101", "--dry-run", "--json"]) == 0
+    assert _remote_files(study_remote) == {"Calculus/My Notes.md"}
+    assert main(["publish", "101", "--json"]) == 0
+    assert "canvas/101-sample-course/pages/week-1.md" in _remote_files(study_remote)

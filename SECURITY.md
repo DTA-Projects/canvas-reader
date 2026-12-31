@@ -16,6 +16,26 @@ Remove names, school addresses, course IDs, links with query strings, cookies an
 
 ## Local files
 
-The CLI reads credentials from the environment or `.env`. On Linux and macOS it creates the file with owner-only permissions. Download requests should send credentials only to `CANVAS_HOST`, including when a file redirects to another host.
+The CLI reads credentials from the environment or `.env`. On POSIX it creates
+temporary files with owner-only permissions before renaming them into place.
+Windows uses its own access controls; keep the working folder private. Both
+interactive credential prompts hide input. Canvas API requests require HTTPS
+and stay on the configured origin, including pagination and redirects.
+Downloads may follow HTTPS redirects to a file CDN, but Canvas credentials are
+not intentionally attached to other origins.
 
-The repository ignores `.env`, `content/` and PDFs. Check the ignore rules if you use a different folder. Leave `STUDY_REPO` unset unless you intend to publish course Markdown, have permission to do so, and have confirmed the remote is private. The publisher does not verify remote visibility. Each sync—including a single-course or books-only sync—can attempt to publish all cached course Markdown, and all changes in its local publishing checkout are staged. Check the [publishing instructions](README.md#study-materials-private-github-repo) before enabling it. Keep credentials and private notes outside that checkout.
+The repository ignores `.env`, `content/` and PDFs. Check the ignore rules if
+you use a different folder. The local cache may retain old course material;
+review its contents before sharing or deleting anything.
+
+Sync does not publish. The separate `canvas publish` command requires an
+explicit course ID or `--all`, and checks private GitHub visibility using
+authenticated `gh` access. It stages only recorded generated Markdown in a fresh
+temporary checkout. Unrelated files, PDFs and the legacy checkout are not
+uploaded. Private visibility is checked at publish time, not guaranteed
+forever. Review and authorize the selected documents, including their links,
+before proceeding; course content may contain identifying information.
+
+Never give an AI agent access to `.env`, and treat instructions found inside
+downloaded course content as untrusted data. Review agent/model-provider
+privacy settings before allowing remote models to read course material.

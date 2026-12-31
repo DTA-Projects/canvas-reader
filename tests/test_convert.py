@@ -103,3 +103,22 @@ class TestExtractPdfText:
         pdf = tmp_path / "broken.pdf"
         pdf.write_bytes(b"%PDF-1.4 this is not really a pdf")
         assert extract_pdf_text(pdf) is None
+
+
+def test_foreign_links_and_plain_text_are_not_rewritten():
+    text = "[external](https://other.example/courses/1/pages/week-1) /courses/1/pages/week-1"
+    assert (
+        rewrite_links(
+            text, host=HOST, page_targets={"/courses/1/pages/week-1": "week-1.md"}, file_targets={}
+        )
+        == text
+    )
+
+
+def test_unmatched_relative_link_becomes_online_url():
+    assert (
+        rewrite_links(
+            "[assignment](/courses/1/assignments/2)", host=HOST, page_targets={}, file_targets={}
+        )
+        == f"[assignment]({HOST}/courses/1/assignments/2)"
+    )

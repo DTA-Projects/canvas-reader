@@ -9,7 +9,7 @@ Install Python 3.11 or later and [uv](https://docs.astral.sh/uv/).
 ```sh
 git clone https://github.com/DTA-Projects/canvas-reader.git
 cd canvas-reader
-uv sync --extra dev
+uv sync --locked --extra dev
 ```
 
 If you already use a virtual environment, `python -m pip install -e ".[dev]"` installs the development dependencies there.
@@ -17,17 +17,17 @@ If you already use a virtual environment, `python -m pip install -e ".[dev]"` in
 ## Checks
 
 ```sh
-uv run pytest
-uv run ruff check src tests
-uv run ruff format --check src tests
+uv run --locked --extra dev pytest
+uv run --locked --extra dev ruff check src tests
+uv run --locked --extra dev ruff format --check src tests
 ```
 
-Run `uv run ruff format src tests` to apply formatting changes. Check that CI passes on Linux, Windows and macOS before merging.
+Run `uv run --locked --extra dev ruff format src tests` to apply formatting changes. Check that CI passes on Linux, Windows and macOS before merging.
 
 ## Pull requests
 
 - Mock HTTP with `responses`. Keep tests offline and use fictional HTML fixtures. Leave out real login details, school names, IDs, course material and PDFs.
-- Follow the existing division of work between `store` for disk access, `canvas` for requests, `convert` for text and `cli` for commands.
+- Follow the existing division of work between `store` for disk access, `canvas` for requests, `convert` for text, `sync` for course orchestration, `publish` for explicit Git exports, and `cli` for commands.
 - Prefer the standard library. Explain any new dependency or module in the pull request.
 
 ## Release checklist (maintainers)
